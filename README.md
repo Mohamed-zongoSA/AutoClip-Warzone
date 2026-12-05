@@ -49,6 +49,18 @@ Les fichiers produits sont rangés dans un dossier `<nom de la vidéo>_rendus` �
 3. `rapport.txt` : les parties, les kills et les clips, avec leurs horaires.
 4. `analyse.npz` : la mémoire de l'analyse, réutilisée au prochain lancement.
 
+## Affichage pendant le rendu
+
+Avant de lancer le rendu, le programme affiche le temps estimé (par exemple « Temps de rendu estimé : ~2:36:10 (dont upscaling IA ~2:27:37, à 4,2 i/s) »). Pendant le rendu, l'écran se lit de bas en haut :
+
+1. La dernière ligne est la barre de progression globale de tout le travail, avec le temps écoulé, le temps restant et le temps total estimés :
+   `#================$------------------------# (54%)  écoulé 1:12:05  reste ~1:01:30  total ~2:13:35`
+2. Juste au-dessus, la ligne « En cours » indique l'étape actuelle et son avancement (pour l'IA : images traitées et vitesse).
+3. Au-dessus, une ligne par clip terminé : `[OK]` avec ou sans IA et le temps passé, ou `[!!]` en cas d'échec de l'IA, avec la raison et les lignes d'erreur de Video2X. Le clip est alors refait sans IA.
+4. À la fin : le nombre de clips passés par l'IA et le temps total.
+
+La sortie technique de ffmpeg et de Video2X n'est pas affichée, sauf en cas d'erreur. La vitesse de l'IA mesurée pendant le rendu est enregistrée dans `config.json` (`upscale_vitesse`) pour rendre l'estimation suivante plus juste.
+
 ## Upscaling IA des clips TikTok
 
 Il s'applique uniquement à la compilation TikTok, et uniquement aux clips déjà découpés. La vidéo brute et la version large ne passent jamais par l'IA.

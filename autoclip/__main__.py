@@ -16,7 +16,8 @@ from .events import detect_games, detect_kills
 from .hud import HudReader
 from .media import (ANALYSE_FPS, VideoInfo, check_tools, find_video2x, nvenc_available, read_hud_frames,
                     video2x_gpu_args)
-from .render import UpscaleIA, _hms, render_tiktok, render_wide
+from .render import FPS_IA_DEFAUT, UpscaleIA, _hms, cout_large, cout_tiktok, render_tiktok, render_wide
+from .suivi import Suivi, duree_txt
 
 CONFIG = Path(__file__).resolve().parent.parent / "config.json"
 LOGO_DEFAUT = Path(__file__).resolve().parent / "assets" / "logo_blackice.png"
@@ -99,7 +100,8 @@ def prepare_upscale(cfg: dict) -> UpscaleIA | None:
     gpu = cfg.get("video2x_gpu")
     ia = UpscaleIA(exe=exe, model=str(cfg.get("upscale_modele") or "realesr-animevideov3"),
                    scale=int(cfg.get("upscale_facteur") or 2),
-                   gpu_args=video2x_gpu_args(exe, None if gpu is None else int(gpu)))
+                   gpu_args=video2x_gpu_args(exe, None if gpu is None else int(gpu)),
+                   fps=float(cfg.get("upscale_vitesse") or FPS_IA_DEFAUT))
     print(f"Upscaling IA : {ia.model}, x{ia.scale}, avec {exe}")
     return ia
 
@@ -206,24 +208,51 @@ def main() -> None:
     (outdir / "rapport.txt").write_text(report + "\n", encoding="utf-8")
     print(f"\nRapport enregistré : {outdir / 'rapport.txt'}")
 
-    if input("\nLancer le rendu ? (O/n) : ").strip().lower() in ("n", "non"):
-        print("Rendu annulé. L'analyse est gardée : relance le programme pour changer l'intervalle sans tout refaire.")
-        return
+    print()
     logo = find_logo(cfg)
     if logo is not None:
         print(f"Logo : {logo.name}")
     gpu = nvenc_available()
     print("Encodage :", "GPU NVIDIA (NVENC)" if gpu else "processeur (pas de GPU NVIDIA détecté)")
-    if want_tiktok and clips:
-        ia = prepare_upscale(cfg) if want_ia else None
-        render_tiktok(info, [(a, b) for a, b, _ in clips], outdir / f"{video.stem}_TikTok.mp4", gpu, ia=ia, logo=logo)
-        print(f"TikTok prêt : {outdir / (video.stem + '_TikTok.mp4')}")
-    elif want_tiktok:
-        print("Aucun kill détecté : pas de compilation TikTok.")
-    if want_wide:
-        render_wide(info, games, outdir / f"{video.stem}_large_1080p.mp4", gpu, logo=logo)
-        print(f"Version large prête : {outdir / (video.stem + '_large_1080p.mp4')}")
-    print("\nTerminé.")
+    ia = prepare_upscale(cfg) if (want_tiktok and clips and want_ia) else None
+
+    # Estimation du temps de rendu (couts mesures avec NVENC ; sans GPU NVIDIA, environ 4 fois plus lent)
+    lent = 1.0 if gpu else 4.0
+    clips_ab = [(a, b) for a, b, _ in clips]
+    est_tiktok = cout_tiktok(info, clips_ab, ia.fps if ia else None) if (want_tiktok and clips) else 0.0
+    est_ia = sum(round((b - a) * info.fps) for a, b in clips_ab) / ia.fps if ia else 0.0
+    est_large = cout_large(info, games) * lent if want_wide else 0.0
+    est_tiktok = (est_tiktok - est_ia) * lent + est_ia
+    print(f"Temps de rendu estimé : ~{duree_txt(est_tiktok + est_large)}"
+          + (f"  (dont upscaling IA ~{duree_txt(est_ia)}, à {ia.fps:.1f} i/s)".replace(".", ",") if ia else ""))
+
+    if input("\nLancer le rendu ? (O/n) : ").strip().lower() in ("n", "non"):
+        print("Rendu annulé. L'analyse est gardée : relance le programme pour changer l'intervalle sans tout refaire.")
+        return
+    print()
+    suivi = Suivi(est_tiktok + est_large)
+    try:
+        if want_tiktok and clips:
+            bilan = render_tiktok(info, clips_ab, outdir / f"{video.stem}_TikTok.mp4", gpu, suivi, ia=ia, logo=logo)
+            if bilan["fps_ia"]:
+                vitesses = sorted(bilan["fps_ia"])
+                cfg["upscale_vitesse"] = round(vitesses[len(vitesses) // 2], 2)   # pour la prochaine estimation
+                save_config(cfg)
+            suivi.log(f"TikTok prêt : {outdir / (video.stem + '_TikTok.mp4')}")
+            if ia is not None:
+                suivi.log(f"Upscaling IA : {bilan['ia_ok']} clip(s) sur {bilan['clips']} avec IA, "
+                          f"temps passé {duree_txt(bilan['temps_ia'])}")
+                if bilan["ia_echec"]:
+                    suivi.log(f"Attention : {bilan['ia_echec']} clip(s) rendu(s) sans IA (voir les lignes [!!]).")
+        elif want_tiktok:
+            suivi.log("Aucun kill détecté : pas de compilation TikTok.")
+        if want_wide:
+            render_wide(info, games, outdir / f"{video.stem}_large_1080p.mp4", gpu, suivi, logo=logo)
+            suivi.log(f"Version large prête : {outdir / (video.stem + '_large_1080p.mp4')}")
+        suivi.fermer(complet=True)
+    finally:
+        suivi.fermer()
+    print(f"\nTerminé en {duree_txt(time.monotonic() - suivi.debut)}.")
 
 
 if __name__ == "__main__":
