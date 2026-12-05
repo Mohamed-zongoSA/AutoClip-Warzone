@@ -106,6 +106,25 @@ def _clip_classique(info: VideoInfo, a: float, d: float, f: Path, gpu: bool, lab
          "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2", str(f)], label)
 
 
+def _duree_video(path: Path) -> float | None:
+    """Duree de la piste video d'un fichier, ou None si le fichier est absent ou illisible."""
+    if not path.is_file() or path.stat().st_size == 0:
+        return None
+    try:
+        r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                            "stream=duration:format=duration", "-of", "default=nw=1:nk=1", str(path)],
+                           capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    valeurs = []
+    for ligne in r.stdout.split():
+        try:
+            valeurs.append(float(ligne))
+        except ValueError:
+            pass
+    return max(valeurs) if r.returncode == 0 and valeurs else None
+
+
 def _clip_ia(info: VideoInfo, a: float, d: float, f: Path, gpu: bool, ia: UpscaleIA, label: str) -> bool:
     """Clip avec upscaling IA, en trois etapes :
     1. decoupage du kill dans la video brute et recadrage 9:16 a la taille native (video seule) ;
@@ -123,11 +142,19 @@ def _clip_ia(info: VideoInfo, a: float, d: float, f: Path, gpu: bool, ia: Upscal
         r = subprocess.run([ia.exe, "-i", str(crop), "-o", str(up), "-p", "realesrgan", "-s", str(ia.scale),
                             "--realesrgan-model", ia.model, "-c", "libx264", "-e", "crf=14", "-e", "preset=veryfast",
                             *ia.gpu_args])
-        ok = r.returncode == 0 and up.is_file() and up.stat().st_size > 0
-    except OSError:
-        ok = False
+        code = r.returncode
+    except OSError as e:
+        code = None
+        print(f"    Video2X n'a pas pu être lancé : {e}")
+    # Video2X 6.4.0 peut renvoyer un code de sortie non nul même après un traitement réussi :
+    # on juge donc le résultat sur le fichier produit (piste vidéo présente, durée proche de celle du clip).
+    duree_ia = _duree_video(up)
+    ok = duree_ia is not None and duree_ia >= d - 0.5
+    if ok and code not in (0, None):
+        print(f"    Video2X a renvoyé le code {code}, mais le fichier produit est complet : il est utilisé.")
     if not ok:
-        print("    Echec de Video2X sur ce clip : il est refait en rendu classique.")
+        detail = "aucun fichier valide" if duree_ia is None else f"fichier incomplet ({duree_ia:.1f} s sur {d:.1f} s)"
+        print(f"    Echec de Video2X sur ce clip (code {code}, {detail}) : il est refait en rendu classique.")
         crop.unlink(missing_ok=True); up.unlink(missing_ok=True)
         return False
     run(["ffmpeg", "-y", "-v", "error", "-stats", "-nostdin", "-i", str(up),
