@@ -61,6 +61,23 @@ Avant de lancer le rendu, le programme affiche le temps estimé (par exemple « 
 
 La sortie technique de ffmpeg et de Video2X n'est pas affichée, sauf en cas d'erreur. La vitesse de l'IA mesurée pendant le rendu est enregistrée dans `config.json` (`upscale_vitesse`) pour rendre l'estimation suivante plus juste.
 
+## Reprise d'un rendu interrompu
+
+Si un rendu s'arrête (Ctrl+C, plantage, coupure de courant), relance simplement `lancer.bat` et choisis la même vidéo. Le programme propose de reprendre avec les mêmes réglages :
+
+1. L'analyse de la vidéo n'est pas refaite.
+2. Les clips TikTok déjà terminés sont gardés (vérifiés un par un : format 1080x1920 et durée complète). Seuls les clips manquants sont faits.
+3. Si la compilation TikTok était finie, elle est gardée et seule la version large est faite.
+
+Le suivi est enregistré dans le dossier des rendus : `reprise.json` (réglages du rendu, supprimé quand tout est fini) et `_clips_temp/plan.json` (clips terminés). Si tu choisis d'autres réglages (intervalle ou IA), les anciens clips sont supprimés et refaits.
+
+## Protections pendant le rendu
+
+1. **Video2X figé** : s'il n'avance plus pendant 3 minutes, il est arrêté et relancé une fois. S'il bloque encore, le clip est fait sans IA et signalé `[!!]`.
+2. **Mise en veille** : Windows ne se met pas en veille pendant le rendu (l'écran peut s'éteindre).
+3. **Clic dans la console** : la sélection de texte est désactivée pendant le rendu. Avant, un clic dans la fenêtre mettait le programme en pause jusqu'à Échap.
+4. **Journal** : toutes les lignes `[OK]` et `[!!]` sont aussi écrites dans `journal_rendu.txt`, dans le dossier des rendus.
+
 ## Upscaling IA des clips TikTok
 
 Il s'applique uniquement à la compilation TikTok, et uniquement aux clips déjà découpés. La vidéo brute et la version large ne passent jamais par l'IA.

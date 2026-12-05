@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 from collections import deque
+from pathlib import Path
 
 _PROGRES_V2X = re.compile(rb"frame=(\d+)/(\d+)")
 _PROGRES_FPS = re.compile(rb"fps=([\d.]+)")
@@ -56,9 +57,11 @@ def minutes_txt(s: float) -> str:
 class Suivi:
     """Progression globale d'un travail decoupe en etapes ponderees (le poids est une estimation en secondes)."""
 
-    def __init__(self, total: float):
+    def __init__(self, total: float, journal: Path | None = None):
         self.total = max(total, 1e-6)
         self.fait = 0.0
+        self.fait_initial = 0.0   # travail deja fait avant cette session (reprise)
+        self.journal = journal
         self.poids = 0.0          # poids de l'etape en cours
         self.frac = 0.0           # avancement de l'etape en cours (0 a 1)
         self.libelle = ""
@@ -88,6 +91,12 @@ class Suivi:
         self.libelle = self.detail = ""
         self.dessiner(force=True)
 
+    def saute(self, poids: float) -> None:
+        """Travail deja fait lors d'une session precedente (reprise) : compte dans la barre, pas dans la vitesse."""
+        self.fait += poids
+        self.fait_initial += poids
+        self.dessiner(force=True)
+
     def ajoute_travail(self, poids: float) -> None:
         """Travail imprevu (un clip a refaire sans IA) ou etape annulee (poids negatif) : corrige le total."""
         self.total = max(self.total + poids, self.fait, 1e-6)
@@ -104,9 +113,10 @@ class Suivi:
         cols = self._largeur()
         f = self.fraction()
         ecoule = time.monotonic() - self.debut
-        if f > 0.01:
-            total_estime = ecoule / f
-            reste = f"  reste ~{duree_txt(total_estime - ecoule)}  total ~{duree_txt(total_estime)}"
+        f_session = f - self.fait_initial / self.total
+        if f_session > 0.01:
+            restant = ecoule * (1 - f) / f_session
+            reste = f"  reste ~{duree_txt(restant)}  total ~{duree_txt(ecoule + restant)}"
         else:
             reste = f"  total estimé ~{duree_txt(self.total)}"
         fin = f" ({f * 100:.0f}%)  écoulé {duree_txt(ecoule)}{reste}"
@@ -145,9 +155,15 @@ class Suivi:
                 print(barre, flush=True)
 
     def log(self, ligne: str) -> None:
-        """Ligne permanente, affichee au-dessus de l'etape en cours et de la barre."""
+        """Ligne permanente, affichee au-dessus de l'etape en cours et de la barre, et ecrite dans le journal."""
         self._effacer()
         print(ligne, flush=True)
+        if self.journal is not None:
+            try:
+                with open(self.journal, "a", encoding="utf-8") as j:
+                    j.write(time.strftime("%Y-%m-%d %H:%M:%S  ") + ligne + "\n")
+            except OSError:
+                pass
         self.affiche = False
         self.dessiner(force=True)
 
@@ -177,13 +193,15 @@ def _lire(flux, q: queue.Queue) -> None:
 
 
 def executer(cmd: list[str], suivi: Suivi, duree: float | None = None, video2x: bool = False,
-             fps_estime: float | None = None, images: int | None = None) -> tuple[int, list[str], float]:
+             fps_estime: float | None = None, images: int | None = None,
+             blocage: float = 600.0) -> tuple[int | None, list[str], float, bool]:
     """Lance un programme sans afficher sa sortie et suit sa progression.
 
     ffmpeg : progression lue avec -progress (temps encode / duree attendue).
     Video2X : progression lue dans ses lignes "frame=N/TOTAL" ; si elles n'arrivent pas, estimation au temps
     ecoule avec fps_estime.
-    Retourne (code de sortie, dernieres lignes de sortie pour diagnostiquer une erreur, vitesse mesuree en i/s ou 0).
+    Chien de garde : si la progression n'avance plus pendant `blocage` secondes, le programme est arrete.
+    Retourne (code de sortie, dernieres lignes de sortie, vitesse mesuree en i/s ou 0, bloque).
     """
     if not video2x:
         cmd = [c for c in cmd if c != "-stats"]
@@ -196,6 +214,10 @@ def executer(cmd: list[str], suivi: Suivi, duree: float | None = None, video2x: 
     debut = time.monotonic()
     vu_progres = False
     fps_mesure = 0.0
+    dernier_mouvement = time.monotonic()
+    dernier_etat = None
+    bloque = False
+    attendu = images / fps_estime if (video2x and images and fps_estime) else None
     try:
         while True:
             try:
@@ -234,24 +256,76 @@ def executer(cmd: list[str], suivi: Suivi, duree: float | None = None, video2x: 
             if video2x and not vu_progres and fps_estime and images:
                 f = (time.monotonic() - debut) * fps_estime / images
                 suivi.avance(min(f, 0.99), "estimation")
+            # chien de garde : l'avancement doit bouger (ou, sans progression lisible, la duree rester raisonnable)
+            etat = round(suivi.frac, 4)
+            maintenant = time.monotonic()
+            if etat != dernier_etat:
+                dernier_etat, dernier_mouvement = etat, maintenant
+            trop_long = (attendu is not None and not vu_progres and maintenant - debut > max(600.0, 3 * attendu))
+            if (vu_progres or not video2x) and maintenant - dernier_mouvement > blocage or trop_long:
+                bloque = True
+                queue_lignes.append(f"bloqué : aucun avancement depuis {int(maintenant - dernier_mouvement)} s")
+                proc.kill()
+                break
             suivi.dessiner()
         proc.wait()
     except BaseException:
         proc.kill()
         proc.wait()
         raise
-    if video2x and not fps_mesure and images:
+    if video2x and not fps_mesure and images and not bloque:
         duree_reelle = time.monotonic() - debut
         fps_mesure = images / duree_reelle if duree_reelle > 0 else 0.0
-    return proc.returncode, list(queue_lignes), fps_mesure
+    return (None if bloque else proc.returncode), list(queue_lignes), fps_mesure, bloque
 
 
 def executer_ou_quitter(cmd: list[str], suivi: Suivi, libelle: str, duree: float | None = None) -> None:
     """Lance ffmpeg ; en cas d'echec, affiche la fin de sa sortie et arrete le programme."""
-    code, lignes, _ = executer(cmd, suivi, duree=duree)
+    code, lignes, _, bloque = executer(cmd, suivi, duree=duree)
     if code != 0:
-        suivi.log(f"[ERREUR] {libelle} : ffmpeg a échoué (code {code}). Dernières lignes :")
+        raison = "bloqué, aucun avancement depuis 10 min" if bloque else f"code {code}"
+        suivi.log(f"[ERREUR] {libelle} : ffmpeg a échoué ({raison}). Dernières lignes :")
         for ligne in lignes[-10:]:
             suivi.log("    " + ligne)
+        suivi.log("Relance le programme : le travail déjà fait sera repris.")
         suivi.fermer()
         sys.exit(f"Echec de ffmpeg pendant : {libelle}")
+
+
+# ----- reglages Windows pendant le rendu -----
+
+def empecher_veille(actif: bool) -> None:
+    """Empeche la mise en veille de Windows pendant le rendu (l'ecran peut toujours s'eteindre)."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
+        ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | (ES_SYSTEM_REQUIRED if actif else 0))
+    except Exception:
+        pass
+
+
+_mode_console_origine: int | None = None
+
+
+def selection_console(autorisee: bool) -> None:
+    """Desactive la selection rapide de la console Windows pendant le rendu : un clic dans la fenetre
+    suspendait le programme tant que la selection restait active. Le mode d'origine est remis a la fin."""
+    global _mode_console_origine
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        h = k32.GetStdHandle(-10)
+        mode = ctypes.c_uint32()
+        if not k32.GetConsoleMode(h, ctypes.byref(mode)):
+            return
+        if not autorisee:
+            _mode_console_origine = mode.value
+            k32.SetConsoleMode(h, (mode.value & ~0x0040) | 0x0080)   # sans QUICK_EDIT, avec EXTENDED_FLAGS
+        elif _mode_console_origine is not None:
+            k32.SetConsoleMode(h, _mode_console_origine)
+    except Exception:
+        pass

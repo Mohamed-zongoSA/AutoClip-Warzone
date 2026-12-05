@@ -16,8 +16,9 @@ from .events import detect_games, detect_kills
 from .hud import HudReader
 from .media import (ANALYSE_FPS, VideoInfo, check_tools, find_video2x, nvenc_available, read_hud_frames,
                     video2x_gpu_args)
-from .render import FPS_IA_DEFAUT, UpscaleIA, _hms, cout_large, cout_tiktok, render_tiktok, render_wide
-from .suivi import Suivi, duree_txt
+from .render import (FPS_IA_DEFAUT, UpscaleIA, _hms, _lire_plan, clips_deja_faits, cout_large, cout_tiktok,
+                     render_tiktok, render_wide)
+from .suivi import Suivi, duree_txt, empecher_veille, selection_console
 
 CONFIG = Path(__file__).resolve().parent.parent / "config.json"
 LOGO_DEFAUT = Path(__file__).resolve().parent / "assets" / "logo_blackice.png"
@@ -156,6 +157,41 @@ def make_clips(kills: list[tuple[int, float, int]], games: list[tuple[float, flo
     return [(a, b, n) for a, b, n, _ in clips]
 
 
+def lire_reprise(outdir: Path) -> dict | None:
+    """Reglages d'un rendu interrompu pour cette video (reprise.json), ou None."""
+    try:
+        return json.loads((outdir / "reprise.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def ecrire_reprise(outdir: Path, rep: dict) -> None:
+    (outdir / "reprise.json").write_text(json.dumps(rep, indent=1, ensure_ascii=False), encoding="utf-8")
+
+
+def proposer_reprise(outdir: Path) -> dict | None:
+    """Si un rendu a ete interrompu pour cette video, propose de le reprendre avec les memes reglages."""
+    rep = lire_reprise(outdir)
+    tmp = outdir / "_clips_temp"
+    nb_clips = len(list(tmp.glob("clip_[0-9][0-9][0-9].mkv"))) if tmp.is_dir() else 0
+    if rep is None:
+        if nb_clips:
+            print(f"\nUn rendu interrompu a laissé {nb_clips} clip(s) terminé(s) pour cette vidéo.\n"
+                  "Ils seront gardés si tu reprends les mêmes réglages qu'avant (intervalle et IA).")
+        return None
+    plan = _lire_plan(tmp) or {}
+    nb = len(plan.get("faits", {})) or nb_clips
+    sorties = " et ".join(x for x, ok in (("compilation TikTok", rep.get("tiktok")),
+                                          ("version large", rep.get("large"))) if ok)
+    print(f"\nUn rendu interrompu existe pour cette vidéo :")
+    print(f"  intervalle {rep.get('intervalle')} s, {sorties}"
+          + (", upscaling IA" if rep.get("ia") else ", sans IA"))
+    if rep.get("tiktok"):
+        print("  compilation TikTok : " + ("terminée" if rep.get("tiktok_fait") else f"{nb} clip(s) déjà faits"))
+    rep_ok = input("Reprendre avec les mêmes réglages ? (O/n) : ").strip().lower() not in ("n", "non")
+    return rep if rep_ok else None
+
+
 def main() -> None:
     os.system("")  # active les couleurs / retours chariot dans la console Windows
     print("=" * 60)
@@ -164,9 +200,16 @@ def main() -> None:
     check_tools()
     cfg = load_config()
     video = ask_video(cfg)
-    interval = ask_interval(cfg)
-    want_tiktok, want_wide = ask_outputs()
-    want_ia = ask_upscale(cfg) if want_tiktok else False
+    outdir = video.parent / f"{video.stem}_rendus"
+    reprise = proposer_reprise(outdir) if outdir.is_dir() else None
+    if reprise:
+        interval = int(reprise["intervalle"])
+        want_tiktok, want_wide = bool(reprise["tiktok"]), bool(reprise["large"])
+        want_ia = bool(reprise["ia"])
+    else:
+        interval = ask_interval(cfg)
+        want_tiktok, want_wide = ask_outputs()
+        want_ia = ask_upscale(cfg) if want_tiktok else False
     cfg["intervalle"] = interval
     if want_tiktok:
         cfg["upscale_ia"] = want_ia
@@ -178,7 +221,6 @@ def main() -> None:
     print(f"\nVidéo : {video.name}  {info.width}x{info.height}  {info.fps:.0f} i/s  durée {_hms(info.duration)}")
     if abs(info.width / info.height - 16 / 9) > 0.02:
         print("Attention : la vidéo n'est pas en 16:9, la lecture de l'interface peut échouer.")
-    outdir = video.parent / f"{video.stem}_rendus"
     outdir.mkdir(exist_ok=True)
 
     data = analyse(info, outdir / "analyse.npz")
@@ -219,20 +261,51 @@ def main() -> None:
     # Estimation du temps de rendu (couts mesures avec NVENC ; sans GPU NVIDIA, environ 4 fois plus lent)
     lent = 1.0 if gpu else 4.0
     clips_ab = [(a, b) for a, b, _ in clips]
-    est_tiktok = cout_tiktok(info, clips_ab, ia.fps if ia else None) if (want_tiktok and clips) else 0.0
-    est_ia = sum(round((b - a) * info.fps) for a, b in clips_ab) / ia.fps if ia else 0.0
-    est_large = cout_large(info, games) * lent if want_wide else 0.0
-    est_tiktok = (est_tiktok - est_ia) * lent + est_ia
+    ancienne = lire_reprise(outdir) or {}
+    tiktok_deja = (bool(ancienne.get("tiktok_fait")) and ancienne.get("intervalle") == interval
+                   and bool(ancienne.get("ia")) == want_ia and (outdir / f"{video.stem}_TikTok.mp4").is_file())
+    faire_tiktok = want_tiktok and bool(clips) and not tiktok_deja
+    faits = clips_deja_faits(info, clips_ab, ia, outdir) if faire_tiktok else set()
+    plan = _lire_plan(outdir / "_clips_temp")
+    if faire_tiktok and plan and plan.get("faits") and not faits and not plan.get("legacy"):
+        print(f"Attention : les {len(plan['faits'])} clip(s) du rendu interrompu ont d'autres réglages "
+              "(intervalle ou IA) : ils seront supprimés et refaits.")
+    if tiktok_deja and want_tiktok:
+        print("Compilation TikTok déjà terminée lors du rendu précédent : elle est gardée.")
+    if faits:
+        print(f"Reprise : {len(faits)} clip(s) sur {len(clips)} déjà faits seront gardés.")
+
+    def estimation(sans: set[int]) -> tuple[float, float, float]:
+        tk = cout_tiktok(info, clips_ab, ia.fps if ia else None, faits=sans) if faire_tiktok else 0.0
+        part_ia = sum(round((b - a) * info.fps) for k, (a, b) in enumerate(clips_ab, 1)
+                      if k not in sans) / ia.fps if (ia and faire_tiktok) else 0.0
+        lg = cout_large(info, games) * lent if want_wide else 0.0
+        return (tk - part_ia) * lent + part_ia, part_ia, lg
+
+    est_tiktok, est_ia, est_large = estimation(faits)
+    total_complet = sum(estimation(set())[i] for i in (0, 2))
     print(f"Temps de rendu estimé : ~{duree_txt(est_tiktok + est_large)}"
-          + (f"  (dont upscaling IA ~{duree_txt(est_ia)}, à {ia.fps:.1f} i/s)".replace(".", ",") if ia else ""))
+          + (f"  (dont upscaling IA ~{duree_txt(est_ia)}, à {ia.fps:.1f} i/s)".replace(".", ",") if ia else "")
+          + ("  pour ce qui reste à faire" if faits else ""))
 
     if input("\nLancer le rendu ? (O/n) : ").strip().lower() in ("n", "non"):
         print("Rendu annulé. L'analyse est gardée : relance le programme pour changer l'intervalle sans tout refaire.")
         return
     print()
-    suivi = Suivi(est_tiktok + est_large)
+    reprise_etat = {"intervalle": interval, "tiktok": want_tiktok, "large": want_wide, "ia": want_ia,
+                    "tiktok_fait": tiktok_deja, "large_fait": False}
+    ecrire_reprise(outdir, reprise_etat)
+    journal = outdir / "journal_rendu.txt"
+    with open(journal, "a", encoding="utf-8") as j:
+        j.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')}  rendu de {video.name}, intervalle {interval} s, "
+                f"{'IA' if ia else 'sans IA'}, estimé {duree_txt(est_tiktok + est_large)} =====\n")
+    suivi = Suivi(total_complet if faire_tiktok else est_tiktok + est_large, journal=journal)
+    if tiktok_deja and want_tiktok:
+        suivi.saute(estimation(set())[0])
+    empecher_veille(True)
+    selection_console(False)
     try:
-        if want_tiktok and clips:
+        if faire_tiktok:
             bilan = render_tiktok(info, clips_ab, outdir / f"{video.stem}_TikTok.mp4", gpu, suivi, ia=ia, logo=logo)
             if bilan["fps_ia"]:
                 vitesses = sorted(bilan["fps_ia"])
@@ -240,18 +313,26 @@ def main() -> None:
                 save_config(cfg)
             suivi.log(f"TikTok prêt : {outdir / (video.stem + '_TikTok.mp4')}")
             if ia is not None:
-                suivi.log(f"Upscaling IA : {bilan['ia_ok']} clip(s) sur {bilan['clips']} avec IA, "
-                          f"temps passé {duree_txt(bilan['temps_ia'])}")
+                inconnus = bilan["repris"] - (bilan["ia_ok"] + bilan["ia_echec"]
+                                              - (bilan["clips"] - bilan["repris"]))
+                suivi.log(f"Upscaling IA : {bilan['ia_ok']} clip(s) sur {bilan['clips']} avec IA"
+                          + (f", {inconnus} repris d'un rendu précédent" if inconnus > 0 else "")
+                          + f", temps passé cette fois {duree_txt(bilan['temps_ia'])}")
                 if bilan["ia_echec"]:
                     suivi.log(f"Attention : {bilan['ia_echec']} clip(s) rendu(s) sans IA (voir les lignes [!!]).")
-        elif want_tiktok:
+            reprise_etat["tiktok_fait"] = True
+            ecrire_reprise(outdir, reprise_etat)
+        elif want_tiktok and not clips:
             suivi.log("Aucun kill détecté : pas de compilation TikTok.")
         if want_wide:
             render_wide(info, games, outdir / f"{video.stem}_large_1080p.mp4", gpu, suivi, logo=logo)
             suivi.log(f"Version large prête : {outdir / (video.stem + '_large_1080p.mp4')}")
         suivi.fermer(complet=True)
+        (outdir / "reprise.json").unlink(missing_ok=True)      # tout est fini : plus rien a reprendre
     finally:
         suivi.fermer()
+        empecher_veille(False)
+        selection_console(True)
     print(f"\nTerminé en {duree_txt(time.monotonic() - suivi.debut)}.")
 
 

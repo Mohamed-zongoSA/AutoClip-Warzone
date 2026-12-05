@@ -8,7 +8,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .media import VideoInfo
+import json
+
 from .suivi import Suivi, executer, executer_ou_quitter, minutes_txt
+
+BLOCAGE_IA = 180.0     # Video2X sans avancer pendant 3 min : considere comme bloque
+ESSAIS_IA = 2          # nombre d'essais de Video2X par clip avant de faire le clip sans IA
 
 
 # Logo : largeur en pixels et position (expressions ffmpeg, W/H = image, w/h = logo).
@@ -115,10 +120,13 @@ def _nb_images(info: VideoInfo, d: float) -> int:
     return max(int(round(d * float(_fps(info)))), 1)
 
 
-def cout_tiktok(info: VideoInfo, clips: list[tuple[float, float]], fps_ia: float | None, fade: float = 0.5) -> float:
-    """Temps estime (s) de la compilation TikTok. fps_ia=None : sans IA."""
+def cout_tiktok(info: VideoInfo, clips: list[tuple[float, float]], fps_ia: float | None, fade: float = 0.5,
+                faits: set[int] | frozenset = frozenset()) -> float:
+    """Temps estime (s) de la compilation TikTok. fps_ia=None : sans IA. faits : clips deja termines (reprise)."""
     total = 0.0
-    for a, b in clips:
+    for k, (a, b) in enumerate(clips, 1):
+        if k in faits:
+            continue
         n = _nb_images(info, b - a)
         total += n * (COUT_DECOUPE + 1 / fps_ia + COUT_APRES_IA) if fps_ia else n * COUT_CLASSIQUE
     duree = sum(b - a for a, b in clips) - fade * max(len(clips) - 1, 0)
@@ -179,21 +187,34 @@ def _clip_ia(info: VideoInfo, a: float, d: float, f: Path, gpu: bool, ia: Upscal
                          *enc_intermediate(gpu), str(crop)], suivi, f"{label} : découpage 9:16", duree=d)
     suivi.termine()
 
-    suivi.etape(f"{label} : upscaling IA x{ia.scale}", n / ia.fps)
-    try:
-        code, lignes, fps = executer([ia.exe, "-i", str(crop), "-o", str(up), "-p", "realesrgan", "-s", str(ia.scale),
-                                      "--realesrgan-model", ia.model, "-c", "libx264", "-e", "crf=14",
-                                      "-e", "preset=veryfast", *ia.gpu_args],
-                                     suivi, video2x=True, fps_estime=ia.fps, images=n)
-    except OSError as e:
-        code, lignes, fps = None, [f"Video2X n'a pas pu être lancé : {e}"], 0.0
-    # Video2X 6.4.0 peut renvoyer un code de sortie non nul meme apres un traitement reussi :
-    # on juge donc le resultat sur le fichier produit (piste video presente, duree proche de celle du clip).
-    duree_ia = _duree_video(up)
-    ok = duree_ia is not None and duree_ia >= d - 0.5
+    for essai in range(1, ESSAIS_IA + 1):
+        titre = f"{label} : upscaling IA x{ia.scale}" + (f" (essai {essai}/{ESSAIS_IA})" if essai > 1 else "")
+        suivi.etape(titre, n / ia.fps if essai == 1 else 0.0)
+        up.unlink(missing_ok=True)
+        try:
+            code, lignes, fps, bloque = executer(
+                [ia.exe, "-i", str(crop), "-o", str(up), "-p", "realesrgan", "-s", str(ia.scale),
+                 "--realesrgan-model", ia.model, "-c", "libx264", "-e", "crf=14", "-e", "preset=veryfast",
+                 *ia.gpu_args],
+                suivi, video2x=True, fps_estime=ia.fps, images=n, blocage=BLOCAGE_IA)
+        except OSError as e:
+            code, lignes, fps, bloque = None, [f"Video2X n'a pas pu être lancé : {e}"], 0.0, False
+        # Video2X 6.4.0 peut renvoyer un code de sortie non nul meme apres un traitement reussi :
+        # on juge donc le resultat sur le fichier produit (piste video presente, duree proche de celle du clip).
+        duree_ia = None if bloque else _duree_video(up)
+        ok = duree_ia is not None and duree_ia >= d - 0.5
+        if ok or not bloque or essai == ESSAIS_IA:
+            break
+        suivi.log(f"  [..]  {label}  Video2X bloqué depuis {int(BLOCAGE_IA // 60)} min : arrêté et relancé "
+                  f"(essai {essai + 1}/{ESSAIS_IA})")
     suivi.termine()
     if not ok:
-        detail = "aucun fichier valide" if duree_ia is None else f"fichier incomplet, {duree_ia:.1f} s sur {d:.1f} s"
+        if bloque:
+            detail = f"bloqué {ESSAIS_IA} fois"
+        elif duree_ia is None:
+            detail = "aucun fichier valide"
+        else:
+            detail = f"fichier incomplet, {duree_ia:.1f} s sur {d:.1f} s"
         # pour le diagnostic : les lignes d'erreur de Video2X, sinon ses dernieres lignes
         erreurs = [l for l in lignes if any(m in l.lower() for m in ("error", "erreur", "critical", "fail"))]
         _clip_ia.diagnostic = (erreurs or lignes)[-4:]
@@ -213,23 +234,137 @@ def _clip_ia(info: VideoInfo, a: float, d: float, f: Path, gpu: bool, ia: Upscal
     return True, "", fps
 
 
+# ----- reprise d'un rendu interrompu -----
+# _clips_temp/plan.json decrit le rendu en cours (video, decoupage des clips, reglages IA) et la liste des clips
+# termines. A la relance, un clip termine est garde s'il correspond au meme plan et si son fichier est complet.
+
+def _signature(info: VideoInfo, clips: list[tuple[float, float]], ia: UpscaleIA | None) -> dict:
+    return {"video": info.path.name, "taille": info.path.stat().st_size,
+            "clips": [[round(a, 3), round(b, 3)] for a, b in clips],
+            "ia": [ia.model, ia.scale] if ia else None}
+
+
+def _lire_plan(tmp: Path) -> dict | None:
+    try:
+        return json.loads((tmp / "plan.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _ecrire_plan(tmp: Path, plan: dict) -> None:
+    f = tmp / "plan.json"
+    f.with_suffix(".tmp").write_text(json.dumps(plan, indent=1), encoding="utf-8")
+    f.with_suffix(".tmp").replace(f)
+
+
+def _plan_reprise(info: VideoInfo, clips: list[tuple[float, float]], ia: UpscaleIA | None, tmp: Path) -> dict:
+    """Plan du rendu : celui de la session precedente s'il correspond, sinon un plan neuf (anciens clips supprimes)."""
+    sig = _signature(info, clips, ia)
+    ancien = _lire_plan(tmp)
+    if ancien and ancien.get("signature") == sig:
+        return ancien
+    if ancien is not None:
+        for f in tmp.glob("clip_*.mkv"):
+            f.unlink(missing_ok=True)       # reglages differents : les anciens clips ne sont plus valables
+    elif any(tmp.glob("clip_*.mkv")):
+        # clips d'une version d'AutoClip sans plan.json : gardes seulement s'ils correspondent (verifie plus loin)
+        plan = {"signature": sig, "faits": {}, "legacy": True}
+        _ecrire_plan(tmp, plan)
+        return plan
+    plan = {"signature": sig, "faits": {}}
+    _ecrire_plan(tmp, plan)
+    return plan
+
+
+def _clip_valide(info: VideoInfo, f: Path, d: float) -> bool:
+    """Un clip termine : fichier 1080x1920 lisible, de la bonne duree."""
+    if not f.is_file():
+        return False
+    try:
+        r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                            "stream=width,height:format=duration", "-of", "default=nw=1", str(f)],
+                           capture_output=True, text=True, timeout=60)
+        v = dict(l.split("=", 1) for l in r.stdout.split() if "=" in l)
+        return (r.returncode == 0 and v.get("width") == "1080" and v.get("height") == "1920"
+                and abs(float(v.get("duration", 0)) - d) < 0.5)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return False
+
+
+def clips_deja_faits(info: VideoInfo, clips: list[tuple[float, float]], ia: UpscaleIA | None,
+                     outdir: Path) -> set[int]:
+    """Numeros (a partir de 1) des clips deja termines lors d'une session precedente et reutilisables."""
+    tmp = outdir / "_clips_temp"
+    plan = _lire_plan(tmp)
+    sig = _signature(info, clips, ia)
+    faits: set[int] = set()
+    if plan is not None and plan.get("signature") == sig and not plan.get("legacy"):
+        candidats = [int(k) for k in plan.get("faits", {})]
+    elif plan is None or plan.get("legacy"):
+        candidats = [k for k in range(1, len(clips) + 1) if (tmp / f"clip_{k:03d}.mkv").is_file()]
+    else:
+        return faits
+    for k in candidats:
+        if 1 <= k <= len(clips):
+            a, b = clips[k - 1]
+            if _clip_valide(info, tmp / f"clip_{k:03d}.mkv", round(b - a, 3)):
+                faits.add(k)
+    return faits
+
+
+def _liste_nums(nums: set[int]) -> str:
+    """{1,2,3,5,7,8} -> '1 à 3, 5, 7 à 8'"""
+    parts, ordre = [], sorted(nums)
+    i = 0
+    while i < len(ordre):
+        j = i
+        while j + 1 < len(ordre) and ordre[j + 1] == ordre[j] + 1:
+            j += 1
+        parts.append(str(ordre[i]) if i == j else f"{ordre[i]} à {ordre[j]}")
+        i = j + 1
+    return ", ".join(parts)
+
+
 def render_tiktok(info: VideoInfo, clips: list[tuple[float, float]], out: Path, gpu: bool, suivi: Suivi,
                   fade: float = 0.5, ia: UpscaleIA | None = None, logo: Path | None = None) -> dict:
     """Compilation TikTok. Retourne un bilan : nombre de clips avec IA, sans IA, temps passe dans l'IA."""
     tmp = out.parent / "_clips_temp"
     tmp.mkdir(parents=True, exist_ok=True)
     files, durs = [], []
-    bilan = {"clips": len(clips), "ia_ok": 0, "ia_echec": 0, "temps_ia": 0.0, "fps_ia": []}
+    bilan = {"clips": len(clips), "ia_ok": 0, "ia_echec": 0, "temps_ia": 0.0, "fps_ia": [], "repris": 0}
+    plan = _plan_reprise(info, clips, ia, tmp)
+    faits = clips_deja_faits(info, clips, ia, out.parent)
+    if plan.get("legacy"):               # clips d'une ancienne version : on les inscrit dans le plan
+        plan["faits"] = {str(k): "inconnu" for k in sorted(faits)}
+        plan.pop("legacy")
+        _ecrire_plan(tmp, plan)
+    for reste in list(tmp.glob("clip_*_9x16.mkv")) + list(tmp.glob("clip_*_ia.mkv")):
+        reste.unlink(missing_ok=True)          # morceaux d'un clip interrompu : il sera refait
+    if faits:
+        suivi.log(f"  [OK]  Reprise : {len(faits)} clip(s) sur {len(clips)} déjà faits, gardés "
+                  f"({_liste_nums(faits)})")
     for k, (a, b) in enumerate(clips, 1):
         f = tmp / f"clip_{k:03d}.mkv"
         d = round(b - a, 3)
         label = f"Clip {k}/{len(clips)} ({_hms(a)} -> {_hms(b)})"
+        if k in faits:
+            n = _nb_images(info, d)
+            suivi.saute(n * (COUT_DECOUPE + 1 / ia.fps + COUT_APRES_IA) if ia else n * COUT_CLASSIQUE)
+            bilan["repris"] += 1
+            if plan["faits"].get(str(k)) == "ia":
+                bilan["ia_ok"] += 1
+            elif plan["faits"].get(str(k)) == "sans_ia":
+                bilan["ia_echec"] += 1
+            files.append(f); durs.append(d)
+            continue
         t0 = time.monotonic()
+        statut = "sans_ia"
         if ia is not None:
             ok, erreur, fps = _clip_ia(info, a, d, f, gpu, ia, label, suivi)
             if fps:
                 bilan["fps_ia"].append(fps)
             if ok:
+                statut = "ia"
                 bilan["ia_ok"] += 1
                 bilan["temps_ia"] += time.monotonic() - t0
                 suivi.log(f"  [OK]  {label}  IA x{ia.scale}  {minutes_txt(time.monotonic() - t0)}"
@@ -244,6 +379,8 @@ def render_tiktok(info: VideoInfo, clips: list[tuple[float, float]], out: Path, 
         else:
             _clip_classique(info, a, d, f, gpu, label, suivi)
             suivi.log(f"  [OK]  {label}  sans IA  {minutes_txt(time.monotonic() - t0)}")
+        plan["faits"][str(k)] = statut          # le clip est fini : il sera garde en cas de reprise
+        _ecrire_plan(tmp, plan)
         files.append(f); durs.append(d)
     inputs: list[str] = []
     for f in files:
