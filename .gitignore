@@ -1,0 +1,16 @@
+# Environnement Python et caches
+.venv/
+__pycache__/
+*.pyc
+
+# Outils telecharges par installer.bat
+tools/
+
+# Reglages personnels (crees au premier lancement)
+config.json
+
+# Videos et rendus
+*.mkv
+*.mp4
+*.mov
+*_rendus/
